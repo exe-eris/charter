@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, createServer as createNetServer, type AddressInfo } from 'node:net';
 import type { Lease } from '../types.js';
 import type { Site } from './site.js';
 import { HomeStore } from './homes.js';
@@ -510,4 +510,34 @@ test('homeWebLookup: asleep wins over static and full web, an operator block win
   assert.equal(look(ID), 'static');
   put(undefined, 'awake');
   assert.deepEqual(look(ID), { port: 23003 });
+});
+
+test('HTTP/1.0 client gets an unchunked body and no Transfer-Encoding from a chunked home answer', async () => {
+  const home = createNetServer((socket) => {
+    socket.once('data', (chunk: Buffer) => {
+      const isHead = chunk.toString('latin1').startsWith('HEAD ');
+      socket.end(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n${isHead ? '' : '5\r\nhello\r\n0\r\n\r\n'}`);
+    });
+  });
+  const homePort = await new Promise<number>((resolve) => home.listen(0, '127.0.0.1', () => resolve((home.address() as AddressInfo).port)));
+  const r = await router(() => ({ port: homePort }));
+  const raw = (req: string): Promise<string> => new Promise((resolve, reject) => {
+    const s = connect(r.port, '127.0.0.1', () => s.write(req));
+    let out = '';
+    s.on('data', (d: Buffer) => { out += d.toString('latin1'); });
+    s.on('end', () => resolve(out));
+    s.on('error', reject);
+  });
+  try {
+    for (const [method, wantBody] of [['GET', 'hello'], ['HEAD', '']] as const) {
+      const text = await raw(`${method} / HTTP/1.0\r\nHost: ${NAME}\r\n\r\n`);
+      const [head = '', body = ''] = text.split('\r\n\r\n');
+      assert.match(head, /^HTTP\/1\.1 200 /);
+      assert.doesNotMatch(head, /^transfer-encoding:/im);
+      assert.equal(body, wantBody, method);
+    }
+  } finally {
+    await r.close();
+    await new Promise<void>((resolve) => home.close(() => resolve()));
+  }
 });

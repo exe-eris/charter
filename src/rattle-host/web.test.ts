@@ -916,3 +916,29 @@ test('500 slow connections to a home\'s page, and a paid tick still answers with
   // When they are gone the name answers again.
   await w.until('a page', async () => (await call(port, b.name, { path: '/none' })).status === 404, 10_000);
 });
+
+test('both hosts send an unchunked body without Transfer-Encoding to an HTTP/1.0 client when a home answers chunked', { skip, timeout: 60_000 }, async (t) => {
+  const results = await Promise.all(KINDS.map(async (kind) => {
+    const { w, port } = await webHost(t, kind);
+    const a = await up(w, 0);
+    const out: Array<{ method: string; status: number; hasTransferEncoding: boolean; body: string; isClosed: boolean }> = [];
+    for (const method of ['GET', 'HEAD'] as const) {
+      const h = await rawHome(t, a.port, (socket) => {
+        socket.end(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n${method === 'HEAD' ? '' : '5\r\nhello\r\n0\r\n\r\n'}`);
+      });
+      const { text, isClosed } = await raw(port, `${method} / HTTP/1.0\r\nHost: ${a.name}\r\n\r\n`);
+      await h.stop();
+      const [head = '', body = ''] = text.split('\r\n\r\n');
+      const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(head)?.[1] ?? 0);
+      out.push({ method, status, hasTransferEncoding: /^transfer-encoding:/im.test(head), body, isClosed });
+    }
+    await w.kill();
+    return out;
+  }));
+  const [theirs, ours] = results as [typeof results[0], typeof results[0]];
+  assert.deepEqual(theirs, ours);
+  assert.deepEqual(theirs, [
+    { method: 'GET', status: 200, hasTransferEncoding: false, body: 'hello', isClosed: true },
+    { method: 'HEAD', status: 200, hasTransferEncoding: false, body: '', isClosed: true },
+  ]);
+});

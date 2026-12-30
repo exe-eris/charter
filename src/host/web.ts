@@ -171,7 +171,12 @@ export function homeWebHandler(deps: HomeWebDeps): RequestListener {
         // The timeout is for starting to answer: a stream already under way (SSE, a slow
         // download) may idle far longer than that between chunks and must not be cut.
         up.setTimeout(0);
-        res.writeHead(answer.statusCode ?? 502, passed(answer.headers));
+        const headers = passed(answer.headers);
+        // RFC 9112 §6.1: never send Transfer-Encoding (chunked) to an HTTP/1.0 client; close-delimit the plain body instead.
+        if (req.httpVersionMajor < 1 || (req.httpVersionMajor === 1 && req.httpVersionMinor === 0)) {
+          delete headers['transfer-encoding'];
+        }
+        res.writeHead(answer.statusCode ?? 502, headers);
         answer.pipe(res);
         answer.on('error', () => res.destroy());
       },
