@@ -916,3 +916,33 @@ test('500 slow connections to a home\'s page, and a paid tick still answers with
   // When they are gone the name answers again.
   await w.until('a page', async () => (await call(port, b.name, { path: '/none' })).status === 404, 10_000);
 });
+
+test('a home that answers before the request body finishes closes the client connection on both hosts', { skip }, async (t) => {
+  const sendPartial = async (port: number, name: string) => {
+    const { text: rawRes, isClosed } = await raw(port, `POST /upload HTTP/1.1\r\nHost: ${name}\r\nContent-Length: 100\r\n\r\nhello`, 1_000);
+    const sep = rawRes.indexOf('\r\n\r\n');
+    const head = sep < 0 ? rawRes : rawRes.slice(0, sep);
+    const body = sep < 0 ? '' : rawRes.slice(sep + 4);
+    const [first = '', ...lines] = head.split('\r\n');
+    const status = Number(first.split(' ')[1]);
+    const headers = Object.fromEntries(lines.map((l) => {
+      const i = l.indexOf(':');
+      return [l.slice(0, i).trim().toLowerCase(), l.slice(i + 1).trim().toLowerCase()];
+    }));
+    return { status, connection: headers.connection, body, isClosed };
+  };
+
+  const results: Partial<Record<Kind, unknown>> = {};
+  for (const kind of KINDS) {
+    await t.test(kind, async (st) => {
+      const { w, port } = await webHost(st, kind);
+      const a = await up(w, 0);
+      await rawHome(st, a.port, (sock) => {
+        sock.end('HTTP/1.1 413 Payload Too Large\r\nContent-Length: 4\r\n\r\nnope');
+      });
+      results[kind] = await sendPartial(port, a.name);
+    });
+  }
+  assert.deepEqual(results.ours, { status: 413, connection: 'close', body: 'nope', isClosed: true });
+  assert.deepEqual(results.theirs, results.ours);
+});

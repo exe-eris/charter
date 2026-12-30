@@ -511,3 +511,34 @@ test('homeWebLookup: asleep wins over static and full web, an operator block win
   put(undefined, 'awake');
   assert.deepEqual(look(ID), { port: 23003 });
 });
+
+test('full web: an early home answer before the request body finishes sends Connection: close and closes', async () => {
+  const { createServer: listen, connect } = await import('node:net');
+  const up = listen((sock) => {
+    sock.once('data', () => {
+      sock.end('HTTP/1.1 413 Payload Too Large\r\nContent-Length: 4\r\n\r\nnope');
+    });
+  });
+  await new Promise<void>((resolve) => up.listen(0, '127.0.0.1', resolve));
+  const upPort = (up.address() as AddressInfo).port;
+  const r = await router(() => ({ port: upPort }));
+  try {
+    const sock = connect(r.port, '127.0.0.1');
+    let raw = '';
+    sock.on('data', (chunk: Buffer) => { raw += chunk.toString('latin1'); });
+    const closed = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1_000);
+      sock.once('close', () => { clearTimeout(timer); resolve(true); });
+    });
+    sock.write(`POST /upload HTTP/1.1\r\nHost: ${NAME}\r\nContent-Length: 100\r\n\r\nhello`);
+    const isClosed = await closed;
+    sock.destroy();
+    assert.equal(isClosed, true);
+    assert.match(raw, /^HTTP\/1\.1 413 /);
+    assert.match(raw, /\r\nConnection: close\r\n/i);
+    assert.ok(raw.endsWith('\r\n\r\nnope'));
+  } finally {
+    await r.close();
+    up.close();
+  }
+});

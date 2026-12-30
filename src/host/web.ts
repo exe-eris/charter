@@ -165,13 +165,21 @@ export function homeWebHandler(deps: HomeWebDeps): RequestListener {
       req.resume();
       return void serve();
     }
+    let reqEnded = req.headers['transfer-encoding'] === undefined && (!req.headers['content-length'] || /^0*$/.test(req.headers['content-length'].trim()));
+    req.once('end', () => {
+      reqEnded = true;
+    });
     const up = request(
       { host: '127.0.0.1', port: home.port, method: req.method, path: req.url, headers: passed(req.headers), timeout: deps.timeoutMs ?? 60_000 },
       (answer) => {
         // The timeout is for starting to answer: a stream already under way (SSE, a slow
         // download) may idle far longer than that between chunks and must not be cut.
         up.setTimeout(0);
-        res.writeHead(answer.statusCode ?? 502, passed(answer.headers));
+        const headers = passed(answer.headers);
+        // If the home answers before the request body finishes, close the client connection so
+        // unread request bytes cannot desynchronize a later request on keep-alive (matches Rattle).
+        if (!reqEnded) headers.connection = 'close';
+        res.writeHead(answer.statusCode ?? 502, headers);
         answer.pipe(res);
         answer.on('error', () => res.destroy());
       },
