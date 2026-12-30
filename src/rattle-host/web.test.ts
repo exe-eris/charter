@@ -916,3 +916,56 @@ test('500 slow connections to a home\'s page, and a paid tick still answers with
   // When they are gone the name answers again.
   await w.until('a page', async () => (await call(port, b.name, { path: '/none' })).status === 404, 10_000);
 });
+
+test('Expect: 100-continue is withheld on rejected, static and down homes, and sent for a live home, on both hosts', { skip, timeout: 60_000 }, async (t) => {
+  const probe = async (kind: Kind) => {
+    const { w, port } = await webHost(t, kind);
+    const a = await up(w, 0, 'static');
+    const b = await up(w, 1);
+    const parse = (res: { text: string; isClosed: boolean }) => ({
+      sentContinue: res.text.startsWith('HTTP/1.1 100'),
+      status: Number(/^HTTP\/1\.1 (\d{3})/.exec(res.text)?.[1]),
+      isClosed: res.isClosed,
+    });
+    const reqFor = (host: string) => `POST / HTTP/1.1\r\nHost: ${host}\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n`;
+    const staticRes = parse(await raw(port, reqFor(a.name), 2_000));
+    const unknownRes = parse(await raw(port, reqFor(`unknown.${DOMAIN}`), 2_000));
+    const downRes = parse(await raw(port, reqFor(b.name), 2_000));
+    const home = await serveAt(t, b.port, (req, res) => {
+      let body = '';
+      req.on('data', (part: Buffer) => { body += String(part); });
+      req.on('end', () => { res.writeHead(201, { 'content-type': 'text/plain' }); res.end(`got:${body}`); });
+    });
+    const liveRes = await new Promise<{ sentContinue: boolean; status: number; body: string }>((resolve) => {
+      const s = connect(port, '127.0.0.1');
+      let text = '';
+      let sentContinue = false;
+      s.on('error', () => undefined);
+      s.on('data', (part: Buffer) => {
+        text += part.toString('latin1');
+        if (!sentContinue && text.includes('100 Continue\r\n\r\n')) {
+          sentContinue = true;
+          s.write('hello');
+        }
+      });
+      s.on('close', () => {
+        const afterContinue = text.split('100 Continue\r\n\r\n')[1] ?? '';
+        const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(afterContinue)?.[1]);
+        resolve({ sentContinue, status, body: afterContinue.includes('got:hello') ? 'got:hello' : afterContinue });
+      });
+      s.write(reqFor(b.name));
+    });
+    await home.stop();
+    await w.kill();
+    return { staticRes, unknownRes, downRes, liveRes };
+  };
+  const theirs = await probe('theirs');
+  const ours = await probe('ours');
+  assert.deepEqual(ours, theirs);
+  assert.deepEqual(ours, {
+    staticRes: { sentContinue: false, status: 405, isClosed: true },
+    unknownRes: { sentContinue: false, status: 404, isClosed: true },
+    downRes: { sentContinue: false, status: 502, isClosed: true },
+    liveRes: { sentContinue: true, status: 201, body: 'got:hello' },
+  });
+});

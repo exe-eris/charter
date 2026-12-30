@@ -1,4 +1,4 @@
-import { request, type IncomingMessage, type RequestListener, type ServerResponse } from 'node:http';
+import { createServer, request, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { isLive, webOff, webStatic } from '../lease.js';
 import { asleep } from '../sleep.js';
 import type { Lease } from '../types.js';
@@ -95,6 +95,14 @@ export function homeWebLookup(store: LeaseStore, homes: HomeStore): HomeWebDeps[
   };
 }
 
+function hasBody(req: IncomingMessage): boolean {
+  if (req.headers['transfer-encoding'] !== undefined) return true;
+  const cl = req.headers['content-length'];
+  if (cl === undefined) return false;
+  const n = Number(Array.isArray(cl) ? cl[0] : cl);
+  return Number.isFinite(n) && n > 0;
+}
+
 /**
  * The host's web router: the Host header names a home, and the request goes to that home's web port on
  * the host's loopback. It listens on loopback behind the host's TLS front, which is the only caller.
@@ -104,7 +112,26 @@ export function homeWebLookup(store: LeaseStore, homes: HomeStore): HomeWebDeps[
  * On any name that is no home, `GET /ask?domain=<name>` answers Caddy's on-demand TLS question (webAsk).
  */
 export function homeWebHandler(deps: HomeWebDeps): RequestListener {
+  return handle(deps, false);
+}
+
+/**
+ * A server for the host's web router that defers `100 Continue` until a live home's port has accepted
+ * the connection, matching the Rattle host and RFC 9110 §10.1.1 so rejected or static requests never
+ * ask the client to send a body.
+ */
+export function homeWebServer(deps: HomeWebDeps): Server {
+  const server = createServer(handle(deps, false));
+  server.on('checkContinue', handle(deps, true));
+  return server;
+}
+
+function handle(deps: HomeWebDeps, wantsContinue: boolean): RequestListener {
   return (req, res) => {
+    let continued = false;
+    const closeIfUncontinued = (): void => {
+      if (wantsContinue && !continued && !res.headersSent) res.setHeader('connection', 'close');
+    };
     const id = homeIdOfWebName(req.headers.host, deps.domain);
     const home = id === undefined ? undefined : deps.lookup(id);
     if (id === undefined) {
@@ -112,15 +139,23 @@ export function homeWebHandler(deps: HomeWebDeps): RequestListener {
       try {
         url = new URL(req.url ?? '/', 'http://router');
       } catch {
+        closeIfUncontinued();
         return note(res, 400, 'Bad request.');
       }
       if (url.pathname === '/ask') {
         const ok = webAsk(deps, url.searchParams.get('domain') ?? undefined);
+        closeIfUncontinued();
         return note(res, ok ? 200 : 404, ok ? 'ok' : 'There is no home at this name.');
       }
     }
-    if (id === undefined || home === undefined) return note(res, 404, 'There is no home at this name.');
-    if (notServing(home)) return refuse(res, home);
+    if (id === undefined || home === undefined) {
+      closeIfUncontinued();
+      return note(res, 404, 'There is no home at this name.');
+    }
+    if (notServing(home)) {
+      closeIfUncontinued();
+      return refuse(res, home);
+    }
     // The lookup above is not the last word: it is re-read while the request is in flight, and the answer is cut
     // once this home no longer answers the same way (taken down, stopped, gone, or static now). Without this, a
     // slow stream keeps serving a taken-down address for as long as the client holds the connection.
@@ -146,7 +181,10 @@ export function homeWebHandler(deps: HomeWebDeps): RequestListener {
     const serve = async (otherwise?: () => void): Promise<void> => {
       // Asleep, stopped or taken down since: there is no box to read the files from.
       const before = look();
-      if (!same(before)) return refuse(res, notServing(before) ? before : 'stopped');
+      if (!same(before)) {
+        closeIfUncontinued();
+        return refuse(res, notServing(before) ? before : 'stopped');
+      }
       let site: SiteRead | undefined;
       try {
         site = deps.site ? await deps.site(id) : 'none';
@@ -156,8 +194,12 @@ export function homeWebHandler(deps: HomeWebDeps): RequestListener {
       if (res.destroyed) return;
       // Reading took a while: an address taken down meanwhile is not answered.
       const now = look();
-      if (!same(now)) return refuse(res, notServing(now) ? now : 'stopped');
+      if (!same(now)) {
+        closeIfUncontinued();
+        return refuse(res, notServing(now) ? now : 'stopped');
+      }
       if (otherwise && (site === undefined || site === 'none')) return otherwise();
+      closeIfUncontinued();
       if (site === undefined) return note(res, 503, 'The files published here cannot be read right now.');
       serveSite(site, req, res);
     };
@@ -176,6 +218,18 @@ export function homeWebHandler(deps: HomeWebDeps): RequestListener {
         answer.on('error', () => res.destroy());
       },
     );
+    if (wantsContinue && hasBody(req)) {
+      const sendContinue = (): void => {
+        if (!continued && !res.headersSent && !res.destroyed && same(look())) {
+          continued = true;
+          res.writeContinue();
+        }
+      };
+      up.on('socket', (socket) => {
+        if (socket.connecting) socket.once('connect', sendContinue);
+        else sendContinue();
+      });
+    }
     up.on('timeout', () => {
       timedOut = true;
       up.destroy(new Error('timeout'));
@@ -183,7 +237,10 @@ export function homeWebHandler(deps: HomeWebDeps): RequestListener {
     let timedOut = false;
     up.on('error', () => {
       if (res.headersSent || res.destroyed) return void res.destroy();
-      const nothing = () => note(res, 502, `Nothing in this home is answering on port ${HOME_WEB_PORT}.`);
+      const nothing = () => {
+        closeIfUncontinued();
+        note(res, 502, `Nothing in this home is answering on port ${HOME_WEB_PORT}.`);
+      };
       if (timedOut || (req.method !== 'GET' && req.method !== 'HEAD')) return nothing();
       void serve(nothing);
     });

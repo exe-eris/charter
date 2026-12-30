@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import type { Lease } from '../types.js';
 import type { Site } from './site.js';
 import { HomeStore } from './homes.js';
 import { LeaseStore } from './store.js';
-import { homeWebHandler, homeWebLookup, webAsk, type HomeWebDeps } from './web.js';
+import { homeWebLookup, homeWebServer, webAsk, type HomeWebDeps } from './web.js';
 
 const DOMAIN = 'homes.example.net';
 const ID = '0123456789abcdef';
@@ -47,7 +47,7 @@ function call(port: number, host: string, opts: { method?: string; path?: string
 
 /** A router in front of `lookup`, and a way to stop it. */
 async function router(lookup: HomeWebDeps['lookup'], opts: Partial<HomeWebDeps> = {}) {
-  const server = createServer(homeWebHandler({ domain: DOMAIN, lookup, ...opts }));
+  const server = homeWebServer({ domain: DOMAIN, lookup, ...opts });
   const port = await listen(server);
   return { port, server, close: () => new Promise((r) => server.close(r)) };
 }
@@ -510,4 +510,65 @@ test('homeWebLookup: asleep wins over static and full web, an operator block win
   assert.equal(look(ID), 'static');
   put(undefined, 'awake');
   assert.deepEqual(look(ID), { port: 23003 });
+});
+
+test('Expect: 100-continue is withheld for rejected, static and down homes, and sent once a live home connects', async () => {
+  const rawHead = (port: number, host: string): Promise<string> =>
+    new Promise((resolve) => {
+      const s = connect(port, '127.0.0.1');
+      let text = '';
+      s.on('error', () => undefined);
+      s.on('data', (c: Buffer) => { text += c.toString('latin1'); });
+      s.on('close', () => resolve(text));
+      s.write(`POST / HTTP/1.1\r\nHost: ${host}\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n`);
+    });
+  const dead = await deadPort();
+  let mode: ReturnType<HomeWebDeps['lookup']> = 'static';
+  const r = await router(() => mode, { site: async () => SITE });
+  const received: string[] = [];
+  const homeServer = createServer((req, res) => {
+    void read(req).then((body) => {
+      received.push(body);
+      res.writeHead(201, { 'content-type': 'text/plain' });
+      res.end(`got:${body}`);
+    });
+  });
+  const homePort = await listen(homeServer);
+  try {
+    const staticRaw = await rawHead(r.port, NAME);
+    assert.equal(staticRaw.startsWith('HTTP/1.1 100'), false, staticRaw);
+    assert.match(staticRaw, /^HTTP\/1\.1 405 /);
+
+    const unknownRaw = await rawHead(r.port, `unknown.${DOMAIN}`);
+    assert.equal(unknownRaw.startsWith('HTTP/1.1 100'), false, unknownRaw);
+    assert.match(unknownRaw, /^HTTP\/1\.1 404 /);
+
+    mode = { port: dead };
+    const downRaw = await rawHead(r.port, NAME);
+    assert.equal(downRaw.startsWith('HTTP/1.1 100'), false, downRaw);
+    assert.match(downRaw, /^HTTP\/1\.1 502 /);
+
+    mode = { port: homePort };
+    const live = await new Promise<{ sawContinue: boolean; text: string }>((resolve) => {
+      const s = connect(r.port, '127.0.0.1');
+      let text = '';
+      let sawContinue = false;
+      s.on('error', () => undefined);
+      s.on('data', (c: Buffer) => {
+        text += c.toString('latin1');
+        if (!sawContinue && text.includes('100 Continue\r\n\r\n')) {
+          sawContinue = true;
+          s.write('hello');
+        }
+      });
+      s.on('close', () => resolve({ sawContinue, text }));
+      s.write(`POST /upload HTTP/1.1\r\nHost: ${NAME}\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n`);
+    });
+    assert.equal(live.sawContinue, true);
+    assert.match(live.text, /HTTP\/1\.1 201 /);
+    assert.deepEqual(received, ['hello']);
+  } finally {
+    await r.close();
+    await new Promise((resolve) => homeServer.close(resolve));
+  }
 });

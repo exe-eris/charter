@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { mkdirSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { BatchSettlementChannelManager } from '@x402/evm/batch-settlement/server';
 import { execBytes, execFileExec } from '../exec.js';
@@ -17,7 +16,7 @@ import { hostHttpApp } from './http.js';
 import { dockerRunner } from './runner.js';
 import { fixTickPrices, LeaseStore, leasePrices } from './store.js';
 import { dockerSiteCopy, siteReader } from './site.js';
-import { homeWebHandler, homeWebLookup, runningLease } from './web.js';
+import { homeWebLookup, homeWebServer, runningLease } from './web.js';
 import { hostTickGate } from './x402.js';
 import { PAID, paidCore } from './paid-rule.js';
 
@@ -193,7 +192,7 @@ async function main(argv: string[]): Promise<number> {
   };
   const web =
     h?.webDomain && homes
-      ? createServer(homeWebHandler({ domain: h.webDomain, lookup: homeWebLookup(store, homes), site, log })).listen(h.webListenPort, '127.0.0.1')
+      ? homeWebServer({ domain: h.webDomain, lookup: homeWebLookup(store, homes), site, log }).listen(h.webListenPort, '127.0.0.1')
       : undefined;
   if (web) console.log(`charter-host web router on 127.0.0.1:${h!.webListenPort} for *.${h!.webDomain}`);
   const claims = claimManager(cfg, x402, schemes);
